@@ -1,0 +1,13 @@
+{{ form.non_field_errors }}
+{% for field in form.visible_fields %}
+  {% if field.name != omitted_field %}
+    <div class="django-field grid gap-2 text-sm [&>label]:font-medium">
+      {{ field.label_tag }}
+      {{ field }}
+      {% if field.help_text %}<div class="break-words text-xs leading-relaxed text-muted [&_ul]:list-disc [&_ul]:ps-4" id="{{ field.auto_id }}_helptext">{{ field.help_text }}</div>{% endif %}
+      {{ field.errors }}
+    </div>
+  {% else %}
+    {{ field.errors }}
+  {% endif %}
+{% endfor %}

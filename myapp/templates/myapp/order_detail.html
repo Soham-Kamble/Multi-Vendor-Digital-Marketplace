@@ -1,0 +1,51 @@
+{% extends 'myapp/base.html' %}
+{% block title %}Order #{{ order.pk }} · Digital Marketplace{% endblock %}
+{% block notices %}{% endblock %}
+{% block body %}
+<section class="mx-auto max-w-2xl space-y-5">
+  <a class="inline-flex rounded text-sm font-medium text-accent hover:underline" href="{% url 'purchases' %}">← My purchases</a>
+  <header class="flex flex-wrap items-center justify-between gap-3 [&_h1]:break-words [&_h1]:text-3xl [&_h1]:font-semibold [&_h1]:tracking-tight sm:[&_h1]:text-4xl [&_p]:text-sm [&_p]:text-muted">
+    <div><h1>{{ order.purchased_product_name }}</h1><p>Order #{{ order.pk }}</p></div>
+    {% if order.checkout_was_closed %}
+      <span class="badge bg-bg text-muted">Checkout closed</span>
+    {% else %}
+      <span class="badge{% if is_paid %} is-active{% endif %}" data-state="{{ order.status }}">{{ order.get_status_display }}</span>
+    {% endif %}
+  </header>
+  <div class="space-y-5 rounded-2xl border border-border bg-surface p-5 shadow-soft sm:p-8">
+    {% if messages %}
+      <div class="grid gap-2" role="status">
+        {% for message in messages %}<p class="toast rounded-xl border border-border bg-bg p-3 text-sm {{ message.tags }}">{{ message }}</p>{% endfor %}
+      </div>
+    {% endif %}
+    <dl class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-x-4 gap-y-3 rounded-xl bg-bg p-4 text-sm [&>dd]:break-words [&>dd]:text-right [&>dd]:font-medium [&>dt]:text-muted">
+      <dt>{% if is_paid %}Amount paid{% else %}Order total{% endif %}</dt><dd>₹{{ order.amount }}</dd>
+      <dt>Ordered on</dt><dd>{{ order.created_on|date:"d M Y, H:i" }}</dd>
+      {% if order.paid_at %}<dt>Paid on</dt><dd>{{ order.paid_at|date:"d M Y, H:i" }}</dd>{% endif %}
+      {% if is_paid and order.razor_payment_id %}<dt>Payment reference</dt><dd>{{ order.razor_payment_id }}</dd>{% endif %}
+    </dl>
+    {% if is_paid %}
+      <div class="flex flex-wrap items-center gap-2 border-t border-border pt-4">
+        {% if download_url %}<a class="btn btn-primary" href="{{ download_url }}">Download product <span aria-hidden="true">↓</span></a>{% endif %}
+        <a class="btn {% if download_url %}btn-secondary{% else %}btn-primary{% endif %}" href="{% url 'download_receipt' order.pk %}">Download receipt</a>
+      </div>
+    {% else %}
+      {% if order.checkout_was_closed %}
+        <p class="text-sm text-muted">If you approved a payment or saw a debit, check its status before trying again.</p>
+      {% endif %}
+      <div class="flex flex-wrap items-center gap-2 border-t border-border pt-4">
+        <form method="post" action="{% url 'check_order_payment' order.pk %}">
+          {% csrf_token %}
+          <button class="btn btn-primary" type="submit">Check payment status</button>
+        </form>
+        {% if order.status == 'PENDING' and not order.checkout_was_closed %}
+          <form method="post" action="{% url 'close_checkout' order.pk %}">
+            {% csrf_token %}
+            <button class="btn btn-secondary" type="submit" name="return_to_order" value="1">Mark checkout closed</button>
+          </form>
+        {% endif %}
+      </div>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

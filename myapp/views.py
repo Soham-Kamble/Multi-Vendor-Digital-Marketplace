@@ -1,522 +1,414 @@
-from django.shortcuts import render, get_object_or_404, reverse, redirect
-from .models import Product, OrderDetail
+import hashlib
+import hmac
+import json
+
+import razorpay
+from cloudinary.exceptions import Error as CloudinaryError
 from django.conf import settings
-from django.views.decorators.csrf import csrf_exempt
-import razorpay, json
-from django.http import JsonResponse, HttpResponseNotFound, FileResponse
-from .forms import ProductForm, UserRegistrationForm
-from django.db.models import Sum
-import datetime
-from django.contrib.auth.decorators import login_required
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.units import inch
-from django.core.paginator import Paginator
 from django.contrib import messages
-
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from rest_framework import permissions
-from rest_framework_simplejwt.tokens import RefreshToken
-from .serializers import UserRegistrationSerializer, ProductSerializer, ProductWriteSerializer, OrderDetailSerializer
-
+from django.contrib.auth.decorators import login_required
+from django.core import signing
 from django.core.cache import cache
-from django.views.decorators.cache import cache_page
+from django.core.paginator import Paginator
+from django.db.models import F
+from django.http import FileResponse, Http404, HttpResponse, JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
+from django.utils import timezone
+from django.views.decorators.cache import never_cache
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST, require_safe
+from .forms import ProductForm, UserRegistrationForm
+from .listings import save_listing
+from .models import OrderDetail, Product
+from .payments import (
+    GatewayAmountLimit,
+    GatewayUnavailable,
+    PaymentConflict,
+    PaymentPending,
+    confirm_checkout_payment,
+    create_gateway_order,
+    finalize_captured_payment,
+    find_gateway_order,
+    reconcile_checkout_order,
+)
+from .receipts import receipt_pdf
+from .reporting import buyer_orders, seller_sales
+from .catalog import PRODUCT_SORTS, public_catalog
+
+
+PAYMENT_CONFIRMATION_SALT = "marketplace.payment-confirmation"
+PRODUCT_DOWNLOAD_SALT = "marketplace.product-download"
+PRODUCT_DOWNLOAD_MAX_AGE = 300
+
+
+@never_cache
+def form_verification_failed(request, reason=""):
+    route = request.resolver_match
+    is_order = bool(route and route.url_name == "check_order_payment")
+    retry_url = reverse("order_detail", kwargs=route.kwargs) if is_order else reverse("index")
+    return render(request, "myapp/form_verification_failed.html", {
+        "retry_url": retry_url,
+        "is_order": is_order,
+    }, status=403)
+
 
 def index(request):
-    products = Product.objects.all().order_by('-id')
-
-    paginator = Paginator(products, 3)
-    page_number = request.GET.get('page')
-    page_obj = paginator.get_page(page_number)
-    return render(request, 'myapp/index.html', {'products': products,'page_obj':page_obj})
+    sort = request.GET.get("sort", "")
+    active_sort = sort if sort in PRODUCT_SORTS else "newest"
+    products, query = public_catalog(request.GET.get("q", ""), active_sort)
+    page = Paginator(products, 3).get_page(request.GET.get("page"))
+    return render(request, "myapp/index.html", {"page_obj": page, "query": query, "active_sort": active_sort})
 
 
 def detail(request, id):
-    product = get_object_or_404(Product, id=id)
-    razor_publishable_key = settings.RAZOR_KEY_ID  # Test key
-    return render(request, 'myapp/detail.html', {
-        'product': product,
-        'razor_publishable_key': razor_publishable_key
+    product = get_object_or_404(Product.objects.select_related("seller"), id=id, is_active=True)
+    publishable_key = settings.RAZOR_KEY_ID if settings.RAZOR_SECRET_KEY else None
+    return render(request, "myapp/detail.html", {
+        "product": product,
+        "razor_publishable_key": publishable_key,
+        "razorpay_test_mode": (publishable_key or "").startswith("rzp_test_"),
     })
 
-@csrf_exempt
+
+@require_POST
 def create_checkout_session(request, id):
-    if request.method == "POST":
-        data = json.loads(request.body) 
-        product = get_object_or_404(Product, id=id)
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Sign in to check out."}, status=401)
+    if not request.user.email:
+        return JsonResponse({"error": "Your account needs an email address to check out."}, status=400)
 
-        client = razorpay.Client(auth=(settings.RAZOR_KEY_ID, settings.RAZOR_SECRET_KEY))
+    product = get_object_or_404(Product, id=id, is_active=True)
+    if product.seller_id == request.user.pk:
+        return JsonResponse({"error": "You cannot purchase your own listing."}, status=400)
+    if product.price < 1:
+        return JsonResponse({"error": "This listing needs an updated price."}, status=409)
 
-        # Create Razorpay order
-        order = client.order.create({
-            "amount": int(product.price * 100),  # paise
-            "currency": "INR",
-            "payment_capture": 1
-        })
-
-        # Save order in DB with pending status
-        order_detail = OrderDetail.objects.create(
-            customer_email=data.get('email'),
-            product=product,
-            razor_order_id = order["id"],
-            amount=product.price,
-            status="PENDING"
-        )
-
+    try:
+        order = create_gateway_order(product, request.user)
+    except GatewayAmountLimit:
         return JsonResponse({
-            "order_id": order["id"],
-            "amount": order["amount"],
-            "currency": order["currency"],
-            "callback_url": request.build_absolute_uri(reverse("payment_handler"))
-        })
+            "error": "This price exceeds the payment provider’s order limit. Contact the seller.",
+        }, status=422)
+    except GatewayUnavailable:
+        return JsonResponse({"error": "Checkout is temporarily unavailable."}, status=503)
 
-    return HttpResponseNotFound()
+    return JsonResponse({
+        "order_id": order.razor_order_id,
+        "close_checkout_url": reverse("close_checkout", args=[order.pk]),
+        "amount": int(order.amount * 100),
+        "currency": "INR",
+        "callback_url": request.build_absolute_uri(reverse("payment_handler")),
+    })
+
+
+def payment_confirmation_url(order):
+    token = signing.dumps(order.pk, salt=PAYMENT_CONFIRMATION_SALT)
+    return reverse("success", query={"confirmation": token})
+
 
 @csrf_exempt
+@require_POST
 def verify_payment(request):
-    import traceback
     try:
         data = json.loads(request.body)
-        client = razorpay.Client(auth=(settings.RAZOR_KEY_ID, settings.RAZOR_SECRET_KEY))
+        if not isinstance(data, dict):
+            raise ValueError("Expected a payment object")
+        order = confirm_checkout_payment(data)
+    except (ValueError, razorpay.errors.SignatureVerificationError):
+        return JsonResponse({"status": "Payment Verification Failed"}, status=400)
+    except OrderDetail.DoesNotExist:
+        return JsonResponse({"status": "Order not found"}, status=404)
+    except PaymentConflict:
+        return JsonResponse({"status": "Payment details conflict with the order"}, status=409)
+    except PaymentPending:
+        return JsonResponse({"status": "Payment Pending"}, status=202)
+    except GatewayUnavailable:
+        return JsonResponse({"status": "Payment confirmation unavailable"}, status=503)
 
-        # 1) verify signature
-        client.utility.verify_payment_signature({
-            'razorpay_order_id': data['razorpay_order_id'],
-            'razorpay_payment_id': data['razorpay_payment_id'],
-            'razorpay_signature': data['razorpay_signature']
-        })
-
-        # 2) find order (search by razor_order_id)
-        order = get_object_or_404(OrderDetail, razor_order_id=data['razorpay_order_id'])
-
-        # 3) save payment id and mark PAID
-        order.razor_payment_id = data['razorpay_payment_id']
-        order.status = "PAID"
-        order.has_paid = True
-        order.save()
-
-        # 4) update product totals
-        product = order.product
-        product.total_sales_amount += int(order.amount)
-        product.total_sales += 1
-        product.save()
-
-        # 5) generate receipt (if not present)
-
-        return JsonResponse({
-            "status": "Payment Verified",
-            "order_id": order.id,
-            "razorpay_order_id": order.razor_order_id,
-        })
-
-    except razorpay.errors.SignatureVerificationError as e:
-        # mark failed
-        try:
-            o = OrderDetail.objects.filter(razor_order_id=data.get('razorpay_order_id')).first()
-            if o:
-                o.status = "FAILED"
-                o.save()
-        except:
-            pass
-        traceback.print_exc()
-        return JsonResponse({"status": "Payment Verification Failed", "error": str(e)}, status=400)
-
-    except Exception as e:
-        traceback.print_exc()
-        return JsonResponse({"status": "Error", "error": str(e)}, status=500)
-
+    return JsonResponse({
+        "status": "Payment Verified",
+        "order_id": order.pk,
+        "razorpay_order_id": order.razor_order_id,
+        "confirmation_url": payment_confirmation_url(order),
+    })
 
 
 @csrf_exempt
+@require_POST
+def payment_handler(request):
+    try:
+        order = confirm_checkout_payment(request.POST)
+    except PaymentPending:
+        return redirect("payment_pending")
+    except GatewayUnavailable:
+        return redirect("payment_pending")
+    except (ValueError, razorpay.errors.SignatureVerificationError, PaymentConflict, OrderDetail.DoesNotExist):
+        return redirect("failed")
+
+    return redirect(payment_confirmation_url(order))
+
+
+@csrf_exempt
+@require_POST
+def razorpay_webhook(request):
+    secret = settings.RAZOR_WEBHOOK_SECRET
+    if not secret:
+        return HttpResponse(status=503)
+
+    signature = request.headers.get("X-Razorpay-Signature", "")
+    expected = hmac.new(secret.encode(), request.body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature.encode(), expected.encode()):
+        return HttpResponse(status=400)
+
+    try:
+        event = json.loads(request.body)
+        if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+            return HttpResponse(status=400)
+        if event["event"] != "payment.captured":
+            return HttpResponse(status=204)
+        payment = event["payload"]["payment"]["entity"]
+        order_id = payment["order_id"]
+        if not isinstance(order_id, str) or not order_id:
+            return HttpResponse(status=400)
+    except (ValueError, KeyError, TypeError):
+        return HttpResponse(status=400)
+
+    try:
+        order = find_gateway_order(order_id)
+        finalize_captured_payment(order, payment)
+    except OrderDetail.DoesNotExist:
+        # A Razorpay account can be shared with other applications.
+        return HttpResponse(status=204)
+    except (PaymentConflict, PaymentPending):
+        return HttpResponse(status=409)
+    return HttpResponse(status=204)
+
+
+@require_safe
+@never_cache
 def payment_success_view(request):
-    order = None
-    # If gateway POSTs data (e.g., razorpay_order_id), prefer that to locate the order
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body.decode('utf-8')) if request.body else {}
-        except Exception:
-            data = request.POST.dict()
+    token = request.GET.get("confirmation")
+    try:
+        order_id = signing.loads(token, salt=PAYMENT_CONFIRMATION_SALT, max_age=600) if token else None
+    except signing.BadSignature:
+        return redirect("failed")
 
-        order_id = data.get('razorpay_order_id') or data.get('order_id')
-        if order_id:
-            order = OrderDetail.objects.filter(razor_payment_id=order_id).order_by('-created_on').first()
+    if order_id is not None:
+        order = get_object_or_404(OrderDetail.objects.select_related("product"), pk=order_id, has_paid=True)
+    elif request.user.is_authenticated:
+        order = buyer_orders(request.user).first()
+    else:
+        order = None
 
-    # If redirected via GET with order id in query params, use that to find the order
-    if not order:
-        # Try both order_id (DB primary key) and razorpay_order_id
-        get_order_id = request.GET.get('order_id')
-        if get_order_id:
-            try:
-                order = OrderDetail.objects.get(id=int(get_order_id))
-            except (OrderDetail.DoesNotExist, ValueError):
-                pass
-        
-        # Fallback: try razorpay_order_id
-        if not order:
-            razorpay_id = request.GET.get('razorpay_order_id')
-            if razorpay_id:
-                order = OrderDetail.objects.filter(razor_payment_id=razorpay_id).order_by('-created_on').first()
+    if order is None:
+        return redirect("failed")
 
-    # Fallback: show most recent paid order for the logged-in user
-    if not order:
-        if request.user and request.user.is_authenticated:
-            order = OrderDetail.objects.filter(customer_email=request.user.email, has_paid=True).order_by('-created_on').first()
-        else:
-            order = None
+    response = render(request, "myapp/payment_success.html", {"order": order})
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
-    return render(request, 'myapp/payment_success.html', {'order': order})
+
+@require_safe
+def payment_pending_view(request):
+    return render(request, "myapp/payment_pending.html")
 
 
 def payment_failed_view(request):
-    error = request.GET.get('error', "Payment failed or cancelled.")
-    return render(request, 'myapp/failed.html',{'error':error})
-
-@login_required
-def create_product(request):
-    if request.method == "POST":
-        product_form = ProductForm(request.POST, request.FILES)
-        print("🟡 POST received:", request.POST)
-        print("🟡 FILES received:", request.FILES)
-
-        if product_form.is_valid():
-            new_product = product_form.save(commit=False)
-            new_product.seller = request.user
-            new_product.save()
-            print("✅ Product created:", new_product.id, new_product.name, new_product.seller)
-            return redirect('dashboard')
-        else:
-            print("❌ Form errors:", product_form.errors)
-
-    else:
-        product_form = ProductForm()
-
-    return render(request, 'myapp/create_product.html', {'product_form': product_form})
-
-
-
-def product_edit(request,id):
-    product = Product.objects.get(id=id)
-    if product.seller != request.user:
-        return redirect('invalid')
-
-    product_form = ProductForm(request.POST or None,request.FILES or None,instance=product)
-    if request.method == 'POST':
-        if product_form.is_valid():
-            product_form.save()
-            return redirect('index')
-    return render(request,'myapp/product_edit.html',{'product_form':product_form,'product':product})
-
-def product_delete(request, id):
-    product = get_object_or_404(Product, id=id)
-
-    # Prevent users from deleting products they don't own
-    if product.seller != request.user:
-        messages.error(request, "You are not allowed to delete this product.")
-        return redirect('index')
-
-    if request.method == "POST":
-        product_name = product.name  # Store name before deleting
-        product.delete()
-        messages.success(request, f"'{product_name}' has been successfully deleted!")
-        return redirect('dashboard')  
-
-    return render(request, 'myapp/delete.html', {'product': product})
-
-
-def dashboard(request):
-    products = Product.objects.filter(seller=request.user).order_by('-id')
-
-    paginator = Paginator(products, 3)
-    page_number = request.GET.get('page')
-    page_obj = paginator.get_page(page_number)
-    return render(request, 'myapp/dashboard.html',{'products':products,'page_obj':page_obj})
-
-def register(request):
-    if request.method == "POST":
-      user_form = UserRegistrationForm(request.POST)  
-      new_user = user_form.save(commit=False)
-      new_user.set_password(user_form.cleaned_data['password'])
-      new_user.save()
-      messages.success(request, "Account created successfully! Please login.")
-      return redirect('login')
-    user_form = UserRegistrationForm()
-    return render(request,'myapp/register.html',{'user_form':user_form})
-
-def invalid(request):
-    return render(request,'myapp/invalid.html')
-
-def my_purchases(request):
-    orders = OrderDetail.objects.filter(
-        customer_email=request.user.email,
-        status="PAID"
-    ).order_by('-created_on')  # newest first
-
-    return render(request,'myapp/purchases.html',{'orders':orders})
-
-
-def sales(request):
-
-    # ONLY include paid orders
-    orders = OrderDetail.objects.filter(
-        product__seller=request.user,
-        status="PAID"
-    )
-
-    total_sales = orders.aggregate(Sum('amount'))
-
-    last_year = datetime.date.today() - datetime.timedelta(days=365)
-    yearly_sales = orders.filter(created_on__gt=last_year).aggregate(Sum('amount'))
-
-    last_month = datetime.date.today() - datetime.timedelta(days=30)
-    monthly_sales = orders.filter(created_on__gt=last_month).aggregate(Sum('amount'))
-
-    last_week = datetime.date.today() - datetime.timedelta(days=7)
-    weekly_sales = orders.filter(created_on__gt=last_week).aggregate(Sum('amount'))
-
-    daily_sales_sums = orders.values('created_on__date') \
-                             .order_by('created_on__date') \
-                             .annotate(sum=Sum('amount'))
-
-    product_sales_sums = orders.values('product__name') \
-                               .order_by('product__name') \
-                               .annotate(sum=Sum('amount'))
-
-    return render(request, 'myapp/sales.html', {
-        'total_sales': total_sales,
-        'yearly_sales': yearly_sales,
-        'monthly_sales': monthly_sales,
-        'weekly_sales': weekly_sales,
-        'daily_sales_sums': daily_sales_sums,
-        'product_sales_sums': product_sales_sums
+    return render(request, "myapp/failed.html", {
+        "error": request.GET.get("error", "Payment failed or cancelled."),
     })
 
 
+@login_required
+def create_product(request):
+    product_form = ProductForm(
+        request.POST if request.method == "POST" else None,
+        request.FILES if request.method == "POST" else None,
+    )
+    if request.method == "POST" and product_form.is_valid():
+        try:
+            save_listing(product_form, request.user)
+        except CloudinaryError:
+            product_form.add_error("image", "Image upload is temporarily unavailable.")
+        except OSError:
+            product_form.add_error("download", "Product file storage is temporarily unavailable.")
+        else:
+            return redirect("dashboard")
+    return render(request, "myapp/create_product.html", {"product_form": product_form})
+
 
 @login_required
-def download_receipt(request, order_id):
-    """Download receipt PDF for a specific order"""
-    try:
-        order = OrderDetail.objects.get(id=order_id)
-        # Verify user owns this order (via email or user account)
-        if order.customer_email != request.user.email:
-            return HttpResponseNotFound("Order not found or access denied")
-        
-        if not order.receipt:
-            return HttpResponseNotFound("Receipt not generated yet")
-        
-        # Open the receipt file and return it
-        receipt_file = order.receipt.open('rb')
-        response = FileResponse(receipt_file, content_type='application/pdf')
-        response['Content-Disposition'] = f'attachment; filename="receipt_{order.id}.pdf"'
-        return response
-    except OrderDetail.DoesNotExist:
-        return HttpResponseNotFound("Order not found")
-    except Exception as e:
-        print(f"Receipt download error: {e}")
-        return HttpResponseNotFound("Could not download receipt")
+def product_edit(request, id):
+    product = get_object_or_404(Product, id=id, seller=request.user)
+    product_form = ProductForm(
+        request.POST if request.method == "POST" else None,
+        request.FILES if request.method == "POST" else None,
+        instance=product,
+    )
+    if request.method == "POST" and product_form.is_valid():
+        try:
+            save_listing(product_form, request.user)
+        except CloudinaryError:
+            product_form.add_error("image", "Image upload is temporarily unavailable.")
+        except OSError:
+            product_form.add_error("download", "Product file storage is temporarily unavailable.")
+        else:
+            return redirect("dashboard")
+    return render(request, "myapp/product_edit.html", {"product_form": product_form, "product": product})
 
 
-# Alternative: Direct URL redirect to Cloudinary
 @login_required
-def download_receipt_url(request, order_id):
-    """Get direct download URL for receipt PDF"""
-    try:
-        order = OrderDetail.objects.get(id=order_id)
-        # Verify user owns this order (via email or user account)
-        if order.customer_email != request.user.email:
-            return JsonResponse({"error": "Access denied"}, status=403)
-        
-        if not order.receipt:
-            return JsonResponse({"error": "Receipt not generated yet"}, status=404)
-        
-        # Return the Cloudinary URL
-        receipt_url = order.receipt.url
-        return JsonResponse({"url": receipt_url})
-    except OrderDetail.DoesNotExist:
-        return JsonResponse({"error": "Order not found"}, status=404)
-    except Exception as e:
-        print(f"Receipt URL error: {e}")
-        return JsonResponse({"error": "Could not get receipt URL"}, status=500)
-
-
-@csrf_exempt
-def payment_handler(request):
+def product_delete(request, id):
+    product = get_object_or_404(Product, id=id, seller=request.user, is_active=True)
     if request.method == "POST":
-        try:
-            payment_id = request.POST.get('razorpay_payment_id', '')
-            order_id   = request.POST.get('razorpay_order_id', '')
-            signature  = request.POST.get('razorpay_signature', '')
-
-            client = razorpay.Client(auth=(settings.RAZOR_KEY_ID, settings.RAZOR_SECRET_KEY))
-
-            # Verify signature
-            client.utility.verify_payment_signature({
-                'razorpay_order_id': order_id,
-                'razorpay_payment_id': payment_id,
-                'razorpay_signature': signature
-            })
-
-            # Update order in DB
-            order = OrderDetail.objects.filter(razor_order_id=order_id).first()
-            if order:
-                order.razor_payment_id = payment_id
-                order.status = "PAID"
-                order.has_paid = True
-                order.save()
-
-                product = order.product
-                product.total_sales_amount += int(order.amount)
-                product.total_sales += 1
-                product.save()
-
-            # ✅ Redirect (not JSON) — UPI expects this
-            return redirect(f'/payment-success/?order_id={order.id}')
-
-        except razorpay.errors.SignatureVerificationError:
-            return redirect('/payment-failed/?error=Signature verification failed')
-        except Exception as e:
-            return redirect(f'/payment-failed/?error={str(e)}')
-
-    return JsonResponse({"status": "Invalid Request"}, status=400)
+        Product.objects.filter(pk=product.pk).update(is_active=False)
+        messages.success(request, f"'{product.name}' was archived.")
+        return redirect("dashboard")
+    return render(request, "myapp/delete.html", {"product": product})
 
 
-
-# JWT Auth Views
-
-class RegisterView(APIView):
-    permission_classes = [permissions.AllowAny]
-
-    def post(self, request):
-        serializer = UserRegistrationSerializer(data=request.data)
-        if serializer.is_valid():
-            serializer.save()
-            return Response({'message': 'Account created successfully'}, status=201)
-        return Response(serializer.errors, status=400)
+@login_required
+@require_POST
+def product_restore(request, id):
+    product = get_object_or_404(Product, id=id, seller=request.user, is_active=False)
+    if product.price < 1:
+        messages.error(request, "Update the listing price to at least INR 1.00 before restoring it.")
+        return redirect("editproduct", id=product.pk)
+    Product.objects.filter(pk=product.pk).update(is_active=True)
+    messages.success(request, f"'{product.name}' was restored.")
+    return redirect("dashboard")
 
 
-class LogoutView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def post(self, request):
-        try:
-            refresh_token = request.data['refresh']
-            token = RefreshToken(refresh_token)
-            token.blacklist()
-            return Response({'message': 'Logged out successfully'})
-        except Exception:
-            return Response({'error': 'Invalid token'}, status=400)
-        
-class DashboardView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request):
-        products = Product.objects.filter(seller=request.user).order_by('-id')
-        serializer = ProductSerializer(products, many=True)
-        return Response(serializer.data)
-    
-class ProductListView(APIView):
-    permission_classes = [permissions.AllowAny]  # public, no token needed
-
-    def get(self, request):
-        products = Product.cache.get('product_list')
-        
-        serializer = ProductSerializer(products, many=True)
-        return Response(serializer.data)
+@login_required
+def dashboard(request):
+    products = Product.objects.filter(seller=request.user).order_by("-id")
+    page = Paginator(products, 3).get_page(request.GET.get("page"))
+    return render(request, "myapp/dashboard.html", {"page_obj": page})
 
 
-class ProductDetailView(APIView):
-    permission_classes = [permissions.AllowAny]  # public, no token needed
-
-    def get(self, request, id):
-        product = get_object_or_404(Product, id=id)
-        serializer = ProductSerializer(product)
-        return Response(serializer.data)
-    
-class ProductCreateView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def post(self, request):
-        serializer = ProductWriteSerializer(data=request.data)
-        if serializer.is_valid():
-            serializer.save(seller=request.user)  # seller pulled from JWT, not request body
-            return Response(serializer.data, status=201)
-        return Response(serializer.errors, status=400)
+def register(request):
+    user_form = UserRegistrationForm(request.POST if request.method == "POST" else None)
+    if request.method == "POST" and user_form.is_valid():
+        user_form.save()
+        messages.success(request, "Account created successfully. Please sign in.")
+        return redirect("login")
+    return render(request, "myapp/register.html", {"user_form": user_form})
 
 
-class ProductEditView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def put(self, request, id):
-        product = get_object_or_404(Product, id=id)
-        if product.seller != request.user:
-            return Response({'error': 'Not authorized'}, status=403)
-        serializer = ProductWriteSerializer(product, data=request.data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=400)
+def invalid(request):
+    return render(request, "myapp/invalid.html")
 
 
-class ProductDeleteView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def delete(self, request, id):
-        product = get_object_or_404(Product, id=id)
-        if product.seller != request.user:
-            return Response({'error': 'Not authorized'}, status=403)
-        name = product.name
-        product.delete()
-        return Response({'message': f'{name} deleted successfully'})
-    
-class MyPurchasesView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request):
-        orders = OrderDetail.objects.filter(
-            customer_email=request.user.email,
-            status="PAID"
-        ).order_by('-created_on')
-        serializer = OrderDetailSerializer(orders, many=True)
-        return Response(serializer.data)
+@login_required
+@require_safe
+@never_cache
+def my_purchases(request):
+    orders = buyer_orders(request.user, paid_only=False)
+    page_obj = Paginator(orders, 12).get_page(request.GET.get("page"))
+    return render(request, "myapp/purchases.html", {"page_obj": page_obj})
 
 
-class SalesView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+def download_claim(order):
+    return [order.pk, order.buyer_id, order.download_asset_id]
 
-    def get(self, request):
-        orders = OrderDetail.objects.filter(
-            product__seller=request.user,
-            status="PAID"
+
+@login_required
+@require_safe
+@never_cache
+def order_detail(request, order_id):
+    orders = buyer_orders(request.user, paid_only=False).select_related("download_asset")
+    order = get_object_or_404(orders, pk=order_id)
+    is_paid = order.has_paid and order.status == OrderDetail.Status.PAID
+    download_url = None
+    if is_paid and order.download_asset_id and order.download_asset.product_id == order.product_id:
+        token = signing.dumps(download_claim(order), salt=PRODUCT_DOWNLOAD_SALT)
+        download_url = reverse("download_product", args=[order.pk], query={"token": token})
+    response = render(request, "myapp/order_detail.html", {
+        "order": order, "is_paid": is_paid, "download_url": download_url,
+    })
+    # Same-origin form submissions need their origin or referrer for Django's CSRF check.
+    response.headers["Referrer-Policy"] = "same-origin"
+    return response
+
+
+@login_required
+@require_POST
+def close_checkout(request, order_id):
+    order = get_object_or_404(OrderDetail.objects.only("pk"), buyer=request.user, pk=order_id)
+    # Closing the browser window is a UI event. A later capture can still mark the order paid.
+    OrderDetail.objects.filter(
+        pk=order.pk, status=OrderDetail.Status.PENDING, has_paid=False, checkout_closed_at__isnull=True,
+    ).update(checkout_closed_at=timezone.now())
+    if request.POST.get("return_to_order") == "1":
+        return redirect("order_detail", order_id=order.pk)
+    return HttpResponse(status=204)
+
+
+@login_required
+@require_POST
+def check_order_payment(request, order_id):
+    order = get_object_or_404(buyer_orders(request.user, paid_only=False), pk=order_id)
+    if order.has_paid:
+        return redirect("order_detail", order_id=order.pk)
+    if not cache.add(f"marketplace:payment-check:{order.pk}", True, timeout=10):
+        messages.info(request, "Please wait a few seconds before checking again.")
+        return redirect("order_detail", order_id=order.pk)
+    try:
+        if reconcile_checkout_order(order):
+            messages.success(request, "Payment confirmed.")
+        else:
+            messages.info(request, "Razorpay has not confirmed a payment for this order yet.")
+    except GatewayUnavailable:
+        messages.error(request, "Razorpay is temporarily unavailable. Try checking this order later.")
+    except PaymentConflict:
+        messages.error(request, "The payment details could not be matched to this order.")
+    return redirect("order_detail", order_id=order.pk)
+
+
+@login_required
+@require_safe
+@never_cache
+def download_product(request, order_id):
+    orders = buyer_orders(request.user).select_related("download_asset")
+    order = get_object_or_404(orders, pk=order_id, download_asset__product_id=F("product_id"))
+    try:
+        claim = signing.loads(
+            request.GET.get("token", ""), salt=PRODUCT_DOWNLOAD_SALT, max_age=PRODUCT_DOWNLOAD_MAX_AGE
         )
+    except signing.BadSignature as exc:
+        raise Http404("Open the order again for a fresh download link.") from exc
+    if claim != download_claim(order):
+        raise Http404
+    asset = order.download_asset
+    try:
+        file = asset.file.open("rb")
+    except FileNotFoundError as exc:
+        raise Http404("This product file is unavailable.") from exc
+    except OSError:
+        return HttpResponse("Product file storage is temporarily unavailable.", status=503)
+    response = FileResponse(
+        file, as_attachment=True, filename=asset.original_name, content_type="application/octet-stream"
+    )
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if request.method == "HEAD":
+        file.close()
+        response.streaming_content = ()
+    return response
 
-        total_sales = orders.aggregate(Sum('amount'))
 
-        last_year = datetime.date.today() - datetime.timedelta(days=365)
-        yearly_sales = orders.filter(created_on__gt=last_year).aggregate(Sum('amount'))
+@login_required
+def sales(request):
+    report = seller_sales(request.user)
+    report["daily_peak"] = max((day["sum"] for day in report["daily_sales_sums"]), default=0)
+    report["product_peak"] = max((listing["sum"] for listing in report["product_sales_sums"]), default=0)
+    return render(request, "myapp/sales.html", report)
 
-        last_month = datetime.date.today() - datetime.timedelta(days=30)
-        monthly_sales = orders.filter(created_on__gt=last_month).aggregate(Sum('amount'))
 
-        last_week = datetime.date.today() - datetime.timedelta(days=7)
-        weekly_sales = orders.filter(created_on__gt=last_week).aggregate(Sum('amount'))
-
-        daily_sales_sums = list(
-            orders.values('created_on__date')
-            .order_by('created_on__date')
-            .annotate(sum=Sum('amount'))
-        )
-
-        product_sales_sums = list(
-            orders.values('product__name')
-            .order_by('product__name')
-            .annotate(sum=Sum('amount'))
-        )
-
-        return Response({
-            'total_sales': total_sales['amount__sum'],
-            'yearly_sales': yearly_sales['amount__sum'],
-            'monthly_sales': monthly_sales['amount__sum'],
-            'weekly_sales': weekly_sales['amount__sum'],
-            'daily_sales_sums': daily_sales_sums,
-            'product_sales_sums': product_sales_sums,
-        })
+@login_required
+@require_safe
+@never_cache
+def download_receipt(request, order_id):
+    order = get_object_or_404(buyer_orders(request.user), pk=order_id)
+    return FileResponse(receipt_pdf(order), as_attachment=True, filename=f"receipt-{order.pk}.pdf")

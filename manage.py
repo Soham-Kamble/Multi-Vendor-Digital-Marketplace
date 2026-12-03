@@ -6,7 +6,10 @@ import sys
 
 def main():
     """Run administrative tasks."""
-    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'mysite.settings')
+    command = sys.argv[1] if len(sys.argv) > 1 else None
+    use_local_settings = command in {"runserver", "createsuperuser"} and os.environ.get("RENDER") != "1"
+    default_settings = "mysite.local_settings" if use_local_settings else "mysite.settings"
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", default_settings)
     try:
         from django.core.management import execute_from_command_line
     except ImportError as exc:
