@@ -1,15 +1,13 @@
 {% extends 'myapp/base.html' %}
+{% block title %}Archive listing · Digital Marketplace{% endblock %}
 {% block body %}
-<div class="flex flex-col justify-center items-center min-h-screen bg-gray-50">
-    <div class="bg-white shadow-lg rounded-lg p-10 w-96 text-center">
-        <h1 class="text-2xl font-bold mb-6 text-gray-800">⚠️ Confirm Delete</h1>
-        <p class="mb-8 text-gray-600">Are you sure you want to delete the product <span class="font-semibold">{{ product.name }}</span>?</p>
-        
-        <form action="{% url 'delete' product.id %}" method="POST" class="flex justify-center gap-4">
-            {% csrf_token %}
-            <button type="submit" class="bg-red-500 hover:bg-red-600 text-white font-bold px-6 py-2 rounded-lg transition">Delete</button>
-            <a href="{% url 'dashboard' %}" class="bg-green-500 hover:bg-green-600 text-white font-bold px-6 py-2 rounded-lg transition">Cancel</a>
-        </form>
-    </div>
-</div>
+<section class="mx-auto max-w-xl space-y-5 rounded-2xl border border-border bg-surface p-5 shadow-soft sm:p-8 [&_h1]:break-words [&_h1]:text-3xl [&_h1]:font-semibold [&_h1]:tracking-tight sm:[&_h1]:text-4xl [&>p]:text-muted">
+  <h1>Archive listing</h1>
+  <p><strong>{{ product.name }}</strong> will be hidden from the storefront. You can restore it from Your Listings.</p>
+  <form action="{% url 'delete' product.pk %}" method="post" class="flex flex-wrap items-center gap-2">
+    {% csrf_token %}
+    <button type="submit" class="btn btn-danger">Archive listing</button>
+    <a class="btn btn-secondary" href="{% url 'dashboard' %}">Cancel</a>
+  </form>
+</section>
 {% endblock %}

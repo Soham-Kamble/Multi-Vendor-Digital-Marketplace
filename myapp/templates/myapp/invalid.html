@@ -1,8 +1,9 @@
 {% extends 'myapp/base.html' %}
+{% block title %}Access denied · Digital Marketplace{% endblock %}
 {% block body %}
-<div class="flex flex-col justify-center items-center min-h-screen">
-    <h1 class="font-bold text-red-500">Invalid Request</h1>
-    
-</div>
-    
+<section class="mx-auto max-w-xl space-y-5 rounded-2xl border border-border bg-surface p-5 shadow-soft sm:p-8 [&_h1]:break-words [&_h1]:text-3xl [&_h1]:font-semibold [&_h1]:tracking-tight sm:[&_h1]:text-4xl [&>p]:text-muted">
+  <h1>Access denied</h1>
+  <p>Your account does not have access to this page.</p>
+  <a class="btn btn-primary" href="{% url 'index' %}">Return to the marketplace</a>
+</section>
 {% endblock %}

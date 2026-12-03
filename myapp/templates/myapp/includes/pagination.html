@@ -1,0 +1,7 @@
+{% if page_obj.has_other_pages %}
+<nav class="mt-6 flex flex-wrap items-center justify-center gap-3 text-sm text-muted" aria-label="{{ pagination_label|default:'Product pages' }}">
+  {% if page_obj.has_previous %}<a class="btn btn-secondary" href="{% querystring page=page_obj.previous_page_number %}{{ anchor|default:'' }}"><span aria-hidden="true">←</span> Previous</a>{% endif %}
+  <span>Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
+  {% if page_obj.has_next %}<a class="btn btn-secondary" href="{% querystring page=page_obj.next_page_number %}{{ anchor|default:'' }}">Next <span aria-hidden="true">→</span></a>{% endif %}
+</nav>
+{% endif %}

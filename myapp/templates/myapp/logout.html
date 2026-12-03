@@ -1,12 +1,8 @@
 {% extends 'myapp/base.html' %}
+{% block title %}Signed out · Digital Marketplace{% endblock %}
 {% block body %}
-<div class="flex flex-col justify-center items-center min-h-screen bg-gray-50 py-6">
-    <div class="bg-white shadow-lg rounded-lg p-10 text-center">
-        <h1 class="font-bold text-2xl mb-4 text-gray-800">You have been logged out</h1>
-        <p class="text-gray-600 mb-6">Thank you for visiting. You can log in again anytime.</p>
-        <a href="{% url 'login' %}" class="bg-green-500 text-white px-6 py-3 rounded hover:bg-green-600 transition font-semibold">
-            Log Back In
-        </a>
-    </div>
-</div>
+<section class="mx-auto max-w-xl space-y-5 rounded-2xl border border-border bg-surface p-5 shadow-soft sm:p-8 [&_h1]:break-words [&_h1]:text-3xl [&_h1]:font-semibold [&_h1]:tracking-tight sm:[&_h1]:text-4xl [&>p]:text-muted">
+  <h1>You’re signed out</h1>
+  <a class="btn btn-primary" href="{% url 'login' %}">Sign in</a>
+</section>
 {% endblock %}

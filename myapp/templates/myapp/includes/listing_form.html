@@ -1,0 +1,16 @@
+{% load marketplace_images %}
+<form method="post" enctype="multipart/form-data" class="grid gap-4" data-listing-form>
+  {% csrf_token %}
+  {% include 'myapp/includes/form_fields.html' with form=product_form omitted_field='download' %}
+  <p class="break-words text-xs leading-relaxed text-muted [&_ul]:list-disc [&_ul]:ps-4">Optional photo, JPEG or PNG up to 5 MB.</p>
+  {% if product.image %}
+    <img class="form-preview aspect-[8/5] w-60 max-w-full rounded-xl bg-bg object-cover" src="{{ product.image|marketplace_image:480 }}" alt="Listing photo" width="240" height="150" decoding="async">
+  {% else %}
+    <img class="form-preview aspect-[8/5] w-60 max-w-full rounded-xl bg-bg object-cover" alt="Listing photo preview" width="240" height="150" hidden>
+  {% endif %}
+  <div class="flex flex-wrap items-center gap-2">
+    <button class="btn btn-primary" type="submit">{% if product %}Save changes{% else %}Publish listing{% endif %}</button>
+    <a class="btn btn-secondary" href="{% url 'dashboard' %}">Cancel</a>
+    {% if product.is_active %}<a class="btn btn-danger" href="{% url 'delete' product.pk %}">Archive listing</a>{% endif %}
+  </div>
+</form>

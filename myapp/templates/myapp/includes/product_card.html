@@ -1,0 +1,49 @@
+{% load marketplace_images %}
+<article class="group flex min-w-0 flex-col rounded-2xl border border-border bg-surface shadow-soft motion-safe:transition motion-safe:duration-200 motion-safe:ease-out motion-safe:hover:-translate-y-1 hover:border-accent/40" data-reveal>
+  {% if not seller_view %}<a class="flex h-full flex-col rounded-2xl" href="{% url 'detail' product.pk %}" aria-labelledby="product-{{ product.pk }}-title">{% endif %}
+  <div class="relative grid aspect-[4/3] place-items-center overflow-hidden rounded-t-2xl bg-accent-soft">
+    {% if product.image %}
+      <span class="absolute inset-0 bg-[linear-gradient(100deg,transparent_30%,rgb(255_255_255_/_0.32)_50%,transparent_70%)] bg-[length:200%_100%] motion-safe:animate-shimmer" data-skeleton aria-hidden="true"></span>
+      <img class="relative h-full w-full object-cover motion-safe:transition-transform motion-safe:duration-300 motion-safe:group-hover:scale-105"
+           src="{{ product.image|marketplace_image:480 }}"
+           srcset="{{ product.image|marketplace_image:480 }} 480w, {{ product.image|marketplace_image:800 }} 800w"
+           sizes="auto, (min-width: 64rem) 350px, (min-width: 40rem) 47vw, 92vw"
+           width="480" height="360" loading="lazy" decoding="async" alt="" data-product-image>
+    {% else %}
+      <span class="grid size-20 -rotate-6 place-items-center rounded-2xl border border-accent/20 bg-surface/60 font-display text-5xl text-accent shadow-soft" aria-hidden="true">{{ product.name|first|upper }}</span>
+    {% endif %}
+  </div>
+  <div class="flex flex-1 flex-col p-4">
+    <h3 class="min-w-0 break-words text-base font-semibold leading-snug" id="product-{{ product.pk }}-title">{{ product.name }}</h3>
+    <p class="mt-2 flex-1 break-words text-sm leading-relaxed text-muted">{{ product.description|truncatewords:18 }}</p>
+    <div class="mt-4 flex flex-wrap items-center justify-between gap-2">
+      <strong class="badge tabular-nums">₹{{ product.price }}</strong>
+      {% if not seller_view %}
+        <span class="inline-flex items-center gap-2 text-sm font-semibold text-accent" aria-hidden="true">View product <span class="motion-safe:transition-transform motion-safe:duration-200 motion-safe:group-hover:translate-x-1">↗</span></span>
+      {% endif %}
+    </div>
+    {% if seller_view %}
+      <div class="mt-4 flex flex-wrap items-center gap-1 border-t border-border pt-2">
+        <span class="badge mr-auto{% if product.is_active %} is-active{% endif %}">{% if product.is_active %}Active{% else %}Archived{% endif %}</span>
+        <a class="btn btn-ghost px-3" href="{% url 'editproduct' product.pk %}">Edit</a>
+        {% if product.is_active %}
+          <a class="btn btn-ghost px-3" href="{% url 'delete' product.pk %}" data-archive-trigger>Archive</a>
+          <dialog class="w-[calc(100%-2rem)] max-w-md rounded-2xl border border-border bg-surface p-6 text-ink shadow-xl backdrop:bg-black/50" aria-labelledby="archive-{{ product.pk }}-title">
+            <h2 id="archive-{{ product.pk }}-title" class="text-xl font-semibold tracking-tight">Archive listing?</h2>
+            <p class="mt-2 break-words text-sm text-muted"><strong>{{ product.name }}</strong> will be hidden from Explore. You can restore it from Listings.</p>
+            <form class="mt-5 flex flex-wrap justify-end gap-2" method="post" action="{% url 'delete' product.pk %}">
+              {% csrf_token %}
+              <button class="btn btn-secondary" type="button" data-archive-cancel autofocus>Cancel</button>
+              <button class="btn btn-danger" type="submit">Archive listing</button>
+            </form>
+          </dialog>
+        {% else %}
+          <form method="post" action="{% url 'product_restore' product.pk %}">
+            {% csrf_token %}<button class="btn btn-ghost px-3" type="submit">Restore</button>
+          </form>
+        {% endif %}
+      </div>
+    {% endif %}
+  </div>
+  {% if not seller_view %}</a>{% endif %}
+</article>
